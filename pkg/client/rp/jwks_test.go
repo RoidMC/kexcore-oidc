@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/lestrrat-go/jwx/v4/jwa"
 	"github.com/lestrrat-go/jwx/v4/jwk"
@@ -340,10 +341,20 @@ func TestKeysFromRemoteConcurrent(t *testing.T) {
 
 	var mu sync.Mutex
 	fetchCount := 0
+	fetchStarted := make(chan struct{}, 1)
+	release := make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		fetchCount++
 		mu.Unlock()
+
+		select {
+		case fetchStarted <- struct{}{}:
+		default:
+		}
+		// Hold the response until every caller has been launched. Otherwise a
+		// caller scheduled after the fetch completed legitimately triggers a
+		// second fetch, making the assertion scheduling-dependent.
 
 		set := createJWKSet(pubKey)
 		data, _ := json.Marshal(set)
@@ -357,16 +368,27 @@ func TestKeysFromRemoteConcurrent(t *testing.T) {
 		jwksURL:    server.URL + "/jwks",
 	}
 
+	var started sync.WaitGroup
+	started.Add(10)
 	var wg sync.WaitGroup
 	for i := 0; i < 10; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			started.Done()
 			keys, _, err := set.keysFromRemote(context.Background())
 			assert.NoError(t, err)
 			assert.NotNil(t, keys)
 		}()
 	}
+	started.Wait()
+
+	select {
+	case <-fetchStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for the first JWKS fetch")
+	}
+	close(release)
 	wg.Wait()
 
 	mu.Lock()
